@@ -210,3 +210,6 @@ __marimo__/
 database/
 *.db
 *.sqlite
+
+# Docs
+docs/
