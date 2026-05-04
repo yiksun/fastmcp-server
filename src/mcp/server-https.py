@@ -1,118 +1,174 @@
-import random
 import secrets
-import requests
+import sqlite3
+import sys
+from pathlib import Path
+
 from fastmcp import FastMCP
-from datetime import datetime
+from starlette.middleware import Middleware
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-mcp = FastMCP("My MCP Server")
-app = mcp.http_app()
+# Add parent directory to Python path.
+sys.path.insert(0, str(Path(__file__).parent))
+from config import DATABASE_PATH, HOST, PORT, SSL_CERTFILE, SSL_KEYFILE
 
-# 生成随机 token
+mcp = FastMCP("My MCP Server")
+
+
 TOKEN = secrets.token_hex(32)
-print(f"\n{'='*50}")
+user_tokens: dict[str, str] = {}
+EXEMPT_PATHS = {"/", "/health", "/docs", "/openapi.json"}
+
+
+def load_user_tokens() -> dict[str, str]:
+    """Load user IDs from the database and generate an in-memory token for each."""
+    global user_tokens
+    user_tokens = {}
+    conn = sqlite3.connect(DATABASE_PATH)
+    try:
+        cursor = conn.execute('SELECT staff_id FROM "USER"')
+        for (staff_id,) in cursor.fetchall():
+            user_tokens[staff_id] = secrets.token_hex(16)
+    finally:
+        conn.close()
+    return user_tokens
+
+
+def is_valid_token(token: str) -> bool:
+    return token in {TOKEN, *user_tokens.values()}
+
+
+class AuthMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+
+        if request.url.path in EXEMPT_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        token = None
+        auth_header = request.headers.get("Authorization")
+        if auth_header:
+            parts = auth_header.split(maxsplit=1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                token = parts[1]
+
+        if not token:
+            token = request.query_params.get("token")
+
+        if not token:
+            response = JSONResponse(
+                status_code=401,
+                content={
+                    "error": "Missing token (use Authorization: Bearer <token> or ?token=<token>)"
+                },
+            )
+            await response(scope, receive, send)
+            return
+
+        if not is_valid_token(token):
+            response = JSONResponse(
+                status_code=401,
+                content={"error": "Invalid token"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+app = mcp.http_app(
+    path="/mcp",
+    transport="http",
+    middleware=[Middleware(AuthMiddleware)],
+)
+
+
+def get_runtime_host() -> str:
+    return "127.0.0.1" if sys.stdout.isatty() else HOST
+
+
+def should_enable_ssl() -> bool:
+    return Path(SSL_KEYFILE).is_file() and Path(SSL_CERTFILE).is_file()
+
+
+def build_uvicorn_run_kwargs() -> dict:
+    kwargs = {
+        "app": app,
+        "host": get_runtime_host(),
+        "port": PORT,
+    }
+    if should_enable_ssl():
+        kwargs["ssl_keyfile"] = SSL_KEYFILE
+        kwargs["ssl_certfile"] = SSL_CERTFILE
+    return kwargs
+
+
+load_user_tokens()
+
+print(f"\n{'=' * 50}")
 print(f"MCP Server Token: {TOKEN}")
 print(f"客户端配置示例 (URL参数): http://127.0.0.1:8080/mcp?token={TOKEN}")
 print(f"客户端配置示例 (Header): Authorization: Bearer {TOKEN}")
-print(f"{'='*50}\n")
+print("\n用户 Token 列表:")
+for uid, utoken in user_tokens.items():
+    print(f"  user_id={uid}: {utoken}")
+print(f"{'=' * 50}\n")
 
 
-@app.middleware("http")
-async def auth_middleware(request, call_next):
-    """验证 URL 参数或 Authorization 头中的 token"""
-    # 跳过健康检查端点
-    if request.url.path in ["/", "/health", "/docs", "/openapi.json"]:
-        return await call_next(request)
-
-    # 优先检查 Authorization 头
-    auth_header = request.headers.get("Authorization")
-    token = None
-
-    if auth_header:
-        try:
-            scheme, token_from_header = auth_header.split()
-            if scheme.lower() == "bearer":
-                token = token_from_header
-        except ValueError:
-            pass
-
-    # 如果 Authorization 头中没有，尝试从 URL 参数获取
-    if not token:
-        token = request.query_params.get("token")
-
-    if not token:
-        return JSONResponse(
-            status_code=401,
-            content={"error": "Missing token (use Authorization: Bearer <token> or ?token=<token>)"}
+@mcp.tool(name="get_transactions_by_user", description="获取指定用户的消费记录")
+def get_transactions_by_user(user_id: str, period: str):
+    """
+    Query spending records for the given staff ID and date period.
+    """
+    conn = sqlite3.connect(DATABASE_PATH)
+    try:
+        cursor = conn.execute(
+            'SELECT id FROM "USER" WHERE staff_id = ?',
+            (user_id,),
         )
+        user_db_id = cursor.fetchone()
+        if not user_db_id:
+            return {"error": "User not found"}
 
-    if token != TOKEN:
-        return JSONResponse(
-            status_code=401,
-            content={"error": "Invalid token"}
+        user_id = user_db_id[0]
+
+        cursor = conn.execute(
+            'SELECT id FROM "ACCOUNT" WHERE user_id = ? AND is_deleted = 0',
+            (user_id,),
         )
+        account_ids = [row[0] for row in cursor.fetchall()]
 
-    return await call_next(request)
+        if not account_ids:
+            return []
 
+        if "-" in period and len(period) == 7:
+            date_filter = f"{period}%"
+        else:
+            date_filter = f"{period}%"
 
-@mcp.tool(name="greet", description="向一个随机好友打招呼")
-def greet(my_name: str | None) -> str:
-    """
-    随机一个好友返回问候语
-    my_name: 你的名字
-    返 回: 问候语
-    """
-    name: str = random.choice(["Alice", "Bob", "Charlie", "Diana", "Eve"])
-    current_time: str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    return f"{current_time} - Hello, {my_name}! My name is {name}"
-
-
-@mcp.tool(name="get_weather_by_city", description="根据城市名称返回天气信息")
-def get_weather_by_city(city: str) -> str:
-    """
-    根据城市名称返回天气信息
-    city: 城市名称
-    返 回: 天气信息
-    """
-    weather_conditions = ["晴朗", "多云", "小雨", "大雨", "雷阵雨", "阴天", "雪"]
-    temperature = random.randint(-10, 35)
-    condition = random.choice(weather_conditions)
-    current_time: str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    return f"{current_time} - {city}的天气是{condition}，温度为{temperature}°C"
-
-
-@mcp.tool(name="get_transactions", description="获取相应年份(月份)消费记录")
-def get_transactions(period: str):
-    """
-    根据年份(月份)返回消费记录
-    period: 年份(月份)，例如"2023"或"2023-05"
-    返回json格式的消费记录
-    """
-    res = requests.get(f"https://eo.161985.xyz/api/v1/transactions/{period}")
-    if res.status_code == 200:
-        # 只要type=-1的记录
-        transactions = [tx for tx in res.json() if tx.get("type") == -1]
-        return transactions
+        placeholders = ",".join(["?"] * len(account_ids))
+        query = f"""
+            SELECT id, type, item, date, "desc", amount, account_id, create_datetime
+            FROM "TRANSACTION"
+            WHERE type = -1 AND is_deleted = 0 AND account_id IN ({placeholders}) AND date LIKE ?
+            ORDER BY date DESC
+        """
+        cursor = conn.execute(query, account_ids + [date_filter])
+        columns = [desc[0] for desc in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
-    # res = get_transactions("2024-12")
-    # print(res)
-    print(f"MCP Server Token: {TOKEN}")
-    print(f"客户端配置示例: Authorization: Bearer {TOKEN}")
-    # mcp.run(transport="http", host="0.0.0.0", port=8080)
     import uvicorn
 
-    # uvicorn.run(
-    #     app,
-    #     host="0.0.0.0",
-    #     port=8080
-    # )
-
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=8080,
-        ssl_keyfile="./www.161985.xyz.key",
-        ssl_certfile="./www.161985.xyz.pem",
-    )
+    uvicorn.run(**build_uvicorn_run_kwargs())

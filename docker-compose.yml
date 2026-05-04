@@ -1,0 +1,17 @@
+services:
+  fastmcp-server-https:
+    build:
+      context: .
+    image: fastmcp-server-https
+    container_name: fastmcp-server-https
+    restart: unless-stopped
+    ports:
+      - "8443:8080"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - /var/www/database:/var/www/database
+      # Enable HTTPS by mounting both files below. The app only turns on SSL
+      # when /www.161985.xyz.key and /www.161985.xyz.pem both exist.
+      # - /var/www/www.161985.xyz.key:/www.161985.xyz.key:ro
+      # - /var/www/www.161985.xyz.pem:/www.161985.xyz.pem:ro
