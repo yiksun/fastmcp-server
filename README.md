@@ -1,9 +1,11 @@
 # fastmcp-server
 
-`fastmcp-server` 是一个基于 FastMCP 的 HTTP MCP 服务，当前提供的工具包括：
+`fastmcp-server` is a FastMCP HTTP service that currently exposes one tool:
+
 - `get_transactions_by_user`
 
-服务默认监听容器内 `8080` 端口，并通过 Bearer Token 或 URL Query Token 进行鉴权。
+The service listens on `/mcp` and accepts either `Authorization: Bearer <token>` or
+`/mcp?token=<token>` for authentication.
 
 ## Install
 
@@ -18,10 +20,27 @@ pip install -r requirements-dev.txt
 python src/mcp/server-https.py
 ```
 
-- 本地交互式终端默认绑定 `127.0.0.1:$PORT`，便于本机测试。
-- 非交互式运行环境默认使用 `config.py` 中的 `HOST` 和 `PORT`，适合服务器或容器部署。
-- 当 `config.py` 中配置的 `SSL_KEYFILE` 和 `SSL_CERTFILE` 文件都存在时，服务会自动启用 HTTPS。
-- 如果证书文件不存在，服务会退回 HTTP 启动，方便本地开发。
+Runtime behavior:
+
+- Local interactive runs bind to `127.0.0.1:8080`.
+- Non-interactive runs use `HOST` and `PORT` from `src/mcp/config.py`.
+- HTTPS is enabled only when both configured SSL files exist.
+- On startup, the app prints one server token and refreshes one token per user into
+  the SQLite table `"MCP_USER_TOKEN"`.
+
+## Database
+
+- Default database path: `database/web_accounting_system.db`
+- Override path: set `DATABASE_PATH=/path/to/web_accounting_system.db`
+- Mount the whole database directory, not only the `.db` file
+
+Example query for a user's token:
+
+```sql
+SELECT token, generated_at
+FROM "MCP_USER_TOKEN"
+WHERE staff_id = ?;
+```
 
 ## Test
 
@@ -29,20 +48,18 @@ python src/mcp/server-https.py
 pytest
 ```
 
-## Data
+The HTTP tests load the server against a temporary copy of the SQLite database so
+the checked-in database file is not modified during the test run.
 
-推荐挂载整个数据库目录，而不是只挂载单个 `.db` 文件：
+## Docker
+
+Example container run:
 
 ```bash
 docker run -d -p 8443:8080 \
   -v /var/www/database:/var/www/database \
+  -e DATABASE_PATH=/var/www/database/web_accounting_system.db \
   -e TZ=Asia/Shanghai \
   --name fastmcp-server-https \
   fastmcp-server-https
 ```
-
-## Notes
-
-- 启动时会打印服务 token 和每个用户 token。
-- `get_transactions_by_user` 查询的是 `type = -1` 记录。
-- 如果修改 `config.py` 中的数据库路径，请同步更新 Docker 挂载路径。

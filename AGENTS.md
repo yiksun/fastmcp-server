@@ -32,7 +32,8 @@ Keep this file aligned with the code in `src/mcp/server-https.py`, not with olde
 - Non-interactive runs use `HOST` and `PORT` from `src/mcp/config.py`
 - Auth accepts either `Authorization: Bearer <token>` or `?token=<token>`
 - Auth-exempt paths are `/`, `/health`, `/docs`, and `/openapi.json`
-- On import/startup, the app generates one server token and one per-user token by reading `USER.staff_id` values from SQLite
+- On import/startup, the app generates one server token and refreshes per-user tokens into `MCP_USER_TOKEN` by reading `USER.staff_id` values from SQLite
+- `DATABASE_PATH` defaults to `database/web_accounting_system.db` in the repo checkout and can be overridden with the `DATABASE_PATH` environment variable
 - HTTPS is enabled only when both configured SSL files exist
 
 ## Data And Query Rules
