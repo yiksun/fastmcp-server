@@ -1,6 +1,7 @@
 import secrets
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastmcp import FastMCP
@@ -18,19 +19,76 @@ mcp = FastMCP("My MCP Server")
 TOKEN = secrets.token_hex(32)
 user_tokens: dict[str, str] = {}
 EXEMPT_PATHS = {"/", "/health", "/docs", "/openapi.json"}
+USER_TOKEN_TABLE = "MCP_USER_TOKEN"
+TOKEN_TIMEZONE = timezone(timedelta(hours=8))
+USER_TOKEN_TABLE_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS "{USER_TOKEN_TABLE}" (
+    staff_id VARCHAR(8) PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,
+    generated_at DATETIME NOT NULL,
+    FOREIGN KEY(staff_id) REFERENCES "USER"(staff_id)
+        ON UPDATE CASCADE
+        ON DELETE CASCADE
+)
+"""
 
 
 def load_user_tokens() -> dict[str, str]:
-    """Load user IDs from the database and generate an in-memory token for each."""
+    """Refresh per-user tokens in SQLite and return the in-memory token cache."""
     global user_tokens
-    user_tokens = {}
-    conn = sqlite3.connect(DATABASE_PATH)
+
+    refreshed_tokens: dict[str, str] = {}
     try:
-        cursor = conn.execute('SELECT staff_id FROM "USER"')
-        for (staff_id,) in cursor.fetchall():
-            user_tokens[staff_id] = secrets.token_hex(16)
+        conn = sqlite3.connect(DATABASE_PATH)
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"Failed to open SQLite database at {DATABASE_PATH} while refreshing MCP user tokens"
+        ) from exc
+
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(USER_TOKEN_TABLE_SCHEMA)
+
+        staff_ids = [
+            row[0]
+            for row in conn.execute('SELECT staff_id FROM "USER" ORDER BY staff_id').fetchall()
+        ]
+        generated_at = datetime.now(TOKEN_TIMEZONE).isoformat(timespec="seconds")
+
+        for staff_id in staff_ids:
+            token = secrets.token_hex(32)
+            refreshed_tokens[staff_id] = token
+            conn.execute(
+                f"""
+                INSERT INTO "{USER_TOKEN_TABLE}" (staff_id, token, generated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(staff_id) DO UPDATE SET
+                    token = excluded.token,
+                    generated_at = excluded.generated_at
+                """,
+                (staff_id, token, generated_at),
+            )
+
+        conn.execute(
+            f"""
+            DELETE FROM "{USER_TOKEN_TABLE}"
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM "USER"
+                WHERE "USER".staff_id = "{USER_TOKEN_TABLE}".staff_id
+            )
+            """
+        )
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise RuntimeError(
+            f"Failed to refresh MCP user tokens in SQLite database at {DATABASE_PATH}"
+        ) from exc
     finally:
         conn.close()
+
+    user_tokens = refreshed_tokens
     return user_tokens
 
 
@@ -115,15 +173,19 @@ load_user_tokens()
 
 print(f"\n{'=' * 50}")
 print(f"MCP Server Token: {TOKEN}")
-print(f"客户端配置示例 (URL参数): http://127.0.0.1:8080/mcp?token={TOKEN}")
-print(f"客户端配置示例 (Header): Authorization: Bearer {TOKEN}")
-print("\n用户 Token 列表:")
-for uid, utoken in user_tokens.items():
-    print(f"  user_id={uid}: {utoken}")
+print(f"Client config example (query): http://127.0.0.1:8080/mcp?token={TOKEN}")
+print(f"Client config example (header): Authorization: Bearer {TOKEN}")
+print(
+    f'User tokens refreshed in SQLite table "{USER_TOKEN_TABLE}" at {DATABASE_PATH} '
+    f"for {len(user_tokens)} users."
+)
 print(f"{'=' * 50}\n")
 
 
-@mcp.tool(name="get_transactions_by_user", description="获取指定用户的消费记录")
+@mcp.tool(
+    name="get_transactions_by_user",
+    description="Query spending transactions for a user by staff ID and period.",
+)
 def get_transactions_by_user(user_id: str, period: str):
     """
     Query spending records for the given staff ID and date period.
