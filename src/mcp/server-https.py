@@ -20,7 +20,7 @@ TOKEN = secrets.token_hex(32)
 user_tokens: dict[str, str] = {}
 EXEMPT_PATHS = {"/", "/health", "/docs", "/openapi.json"}
 USER_TOKEN_TABLE = "MCP_USER_TOKEN"
-TOKEN_TIMEZONE = timezone(timedelta(hours=8))
+TOKEN_TIMEZONE = timezone.utc
 USER_TOKEN_TABLE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS "{USER_TOKEN_TABLE}" (
     staff_id VARCHAR(8) PRIMARY KEY,
@@ -51,9 +51,11 @@ def load_user_tokens() -> dict[str, str]:
 
         staff_ids = [
             row[0]
-            for row in conn.execute('SELECT staff_id FROM "USER" ORDER BY staff_id').fetchall()
+            for row in conn.execute(
+                'SELECT staff_id FROM "USER" ORDER BY staff_id'
+            ).fetchall()
         ]
-        generated_at = datetime.now(TOKEN_TIMEZONE).isoformat(timespec="seconds")
+        generated_at = datetime.now()
 
         for staff_id in staff_ids:
             token = secrets.token_hex(32)
@@ -69,16 +71,14 @@ def load_user_tokens() -> dict[str, str]:
                 (staff_id, token, generated_at),
             )
 
-        conn.execute(
-            f"""
+        conn.execute(f"""
             DELETE FROM "{USER_TOKEN_TABLE}"
             WHERE NOT EXISTS (
                 SELECT 1
                 FROM "USER"
                 WHERE "USER".staff_id = "{USER_TOKEN_TABLE}".staff_id
             )
-            """
-        )
+            """)
         conn.commit()
     except sqlite3.Error as exc:
         conn.rollback()
